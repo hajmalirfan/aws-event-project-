@@ -1,0 +1,59 @@
+
+print("================================")
+print(" Welcome to College Assistant Bot")
+print("================================")
+print("Type 'bye' to exit.")
+
+while True:
+    user=input("\nYou: ").strip().lower()
+
+    if user=="bye":
+        print("Bot: Thank you! Have a nice day.")
+        break
+
+    elif user in ["hello", "hi", "hey"]:
+        print("Bot: Hello! Welcome to our college. How can I help you?")
+
+    elif user=="library":
+        print("Bot: Library timings: 8:30 AM to 6:00 PM.")
+        print("     Working days: Monday to Saturday.")
+
+    elif user=="bus":
+        print("Bot: You can apply for a bus pass at the transport office.")
+
+    elif user=="admission":
+        print("Bot: Contact the admission office for admission details.")
+
+    elif user=="fees":
+        print("Bot: Please contact the accounts department for fee details.")
+
+    elif user=="canteen":
+        print("Bot: The college canteen is available during college hours.")
+
+    elif user=="exam":
+        print("Bot: Contact the examination cell for exam schedules.")
+
+    elif user=="courses":
+        print("Bot: Our college offers various engineering courses.")
+
+    elif user=="contact":
+        print("Bot: Please visit the college office for contact details.")
+
+    elif user=="help":
+        print("""
+Bot: Available commands:
+     hello
+     library
+     bus
+     admission
+     fees
+     canteen
+     exam
+     courses
+     contact
+     bye
+""")
+
+    else:
+        print("Bot: Sorry, I don't understand.")
+        print("     Type 'help' to see available commands.")
