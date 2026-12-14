@@ -1,0 +1,10 @@
+opencv-python>=4.8
+numpy>=1.24
+
+# Optional: object detection (downloads PyTorch the first time, ~2 GB).
+# Without it the app still runs in colour-only mode.
+# ultralytics>=8.3
+
+# Optional: Unitree R1 head camera over WebRTC. Windows support varies;
+# if it fails, use the Ubuntu PC2 bridge and --source stream:...
+# unitree-webrtc-sdk[video]
