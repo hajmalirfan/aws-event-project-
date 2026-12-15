@@ -71,52 +71,42 @@ class _OpenCVCamera(CameraSource):
             self._cap.release()
             self._cap = None
 
-    @property
-    def fps(self) -> float:
-        if self._cap is None:
-            return 0.0
-        return float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
-
 
 class WebcamCamera(_OpenCVCamera):
-    """Local USB / built-in camera on this Windows PC.
+    """Local USB / built-in camera.
 
     ``index=None`` means "auto": probe the available indices and use the first
-    one that returns a non-black frame, because Windows machines often expose
-    virtual / disconnected cameras at index 0.
+    one that returns a real, non-black frame. A string (e.g. ``/dev/video2``)
+    opens that device node directly, which is useful on Ubuntu.
     """
 
-    def __init__(
-        self,
-        index: int | None = 0,
-        width: int = 1280,
-        height: int = 720,
-        fps: int = 30,
-    ) -> None:
+    def __init__(self, index: int | str | None = 0, width: int = 1280, height: int = 720, fps: int = 30) -> None:
         super().__init__()
         self.index = index
         self.width = width
         self.height = height
         self.fps_target = fps
-        self.auto_selected = False
 
     def open(self) -> "WebcamCamera":
         if self.index is None:
             self.index = pick_webcam()
-            self.auto_selected = True
             print(
                 f"[camera] Auto-selected webcam {self.index} "
                 "(lower indices were black or empty)."
             )
 
-        # DirectShow opens much faster than the default backend on Windows and
-        # does not stall for several seconds per missing device.
-        backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
-        backend_name = os.getenv("R1VISION_WEBCAM_BACKEND", "").upper()
-        if backend_name == "MSMF":
-            backend = cv2.CAP_MSMF
+        # DirectShow on Windows, V4L2 on Linux: both open faster than the
+        # generic backend and avoid multi-second stalls on missing devices.
+        if os.name == "nt":
+            backend = cv2.CAP_DSHOW
+            if os.getenv("R1VISION_WEBCAM_BACKEND", "").upper() == "MSMF":
+                backend = cv2.CAP_MSMF
+        else:
+            backend = getattr(cv2, "CAP_V4L2", cv2.CAP_ANY)
+            if os.getenv("R1VISION_WEBCAM_BACKEND", "").upper() == "ANY":
+                backend = cv2.CAP_ANY
 
-        self._open_capture(self.index, backend, name=f"webcam {self.index}")
+        self._open_capture(self.index, backend, name=f"camera {self.index}")
         assert self._cap is not None
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
@@ -160,11 +150,7 @@ class VideoFileCamera(_OpenCVCamera):
 
 
 class StreamCamera(_OpenCVCamera):
-    """RTSP / HTTP(Ubuntu bridge) stream over the LAN.
-
-    On the Ubuntu PC2 bridge, relay the R1 frames as MJPEG (or RTSP) and point
-    this at the URL, e.g. ``stream:http://192.168.1.20:8080/video``.
-    """
+    """RTSP / HTTP(MJPEG) stream over the LAN (the Ubuntu PC2 bridge)."""
 
     def __init__(self, url: str, timeout_seconds: float = 5.0) -> None:
         super().__init__()
@@ -186,17 +172,115 @@ class StreamCamera(_OpenCVCamera):
         return f"network stream {self.url}"
 
 
+class StereoCamera(CameraSource):
+    """Binocular source: two cameras, or one side-by-side stereo frame.
+
+    ``read()`` returns the two views combined horizontally, so the rest of the
+    app keeps working unchanged. ``read_pair()`` gives the raw (left, right)
+    frames for depth processing.
+    """
+
+    is_stereo = True
+
+    def __init__(
+        self,
+        left: CameraSource,
+        right: Optional[CameraSource] = None,
+        split: bool = False,
+    ) -> None:
+        self.left_source = left
+        self.right_source = right
+        self.split = split or right is None
+        self._matcher = None
+        self._matcher_disparities = 0
+
+    def open(self) -> "StereoCamera":
+        self.left_source.open()
+        if self.right_source is not None:
+            try:
+                self.right_source.open()
+            except Exception:
+                self.left_source.release()
+                raise
+        return self
+
+    def read_pair(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """Return ``(left, right)`` frames, or ``None`` if either is missing."""
+        if self.right_source is None:
+            frame = self.left_source.read()
+            if frame is None:
+                return None
+            middle = frame.shape[1] // 2
+            return frame[:, :middle], frame[:, middle : middle * 2]
+
+        left = self.left_source.read()
+        right = self.right_source.read()
+        if left is None or right is None:
+            return None
+        return left, right
+
+    def read(self) -> Optional[np.ndarray]:
+        pair = self.read_pair()
+        if pair is None:
+            return None
+        left, right = pair
+        if right.shape[0] != left.shape[0]:
+            right = cv2.resize(right, (right.shape[1], left.shape[0]))
+        return np.hstack([left, right])
+
+    def depth_map(
+        self, left: np.ndarray, right: np.ndarray, num_disparities: int = 64
+    ) -> np.ndarray:
+        """Colourised disparity map (warm = near) from the left/right pair."""
+        if right.shape[:2] != left.shape[:2]:
+            right = cv2.resize(right, (left.shape[1], left.shape[0]))
+
+        num_disparities = max(16, (int(num_disparities) // 16) * 16)
+        # StereoSGBM requires numDisparities < image width.
+        num_disparities = min(num_disparities, max(16, ((left.shape[1] - 1) // 16) * 16))
+        if self._matcher is None or self._matcher_disparities != num_disparities:
+            block = 5
+            self._matcher = cv2.StereoSGBM_create(
+                minDisparity=0,
+                numDisparities=num_disparities,
+                blockSize=block,
+                P1=8 * 3 * block * block,
+                P2=32 * 3 * block * block,
+                disp12MaxDiff=1,
+                uniquenessRatio=10,
+                speckleWindowSize=100,
+                speckleRange=2,
+                mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
+            )
+            self._matcher_disparities = num_disparities
+
+        disparity = self._matcher.compute(
+            cv2.cvtColor(left, cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(right, cv2.COLOR_BGR2GRAY),
+        ).astype(np.float32) / 16.0
+        disparity = np.clip(disparity, 0, num_disparities)
+        visual = cv2.normalize(disparity, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        return cv2.applyColorMap(visual, cv2.COLORMAP_JET)
+
+    def release(self) -> None:
+        self.left_source.release()
+        if self.right_source is not None:
+            self.right_source.release()
+
+    def describe(self) -> str:
+        if self.right_source is None:
+            return f"stereo split ({self.left_source.describe()})"
+        return (
+            f"stereo pair ({self.left_source.describe()} | "
+            f"{self.right_source.describe()})"
+        )
+
+
 class RobotCamera(CameraSource):
     """Unitree R1 head camera over the community WebRTC SDK.
 
-    Kept behind a lazy import on purpose: the app must still run on a PC
-    without the SDK installed. Connection details come from the environment
-    (``UNITREE_ROBOT_IP``, ``UNITREE_AES_KEY``, ``UNITREE_ROBOT``); never
-    hard-code the AES key.
-
-    If the WebRTC SDK is unavailable and ``fallback_url`` is set, this
-    transparently switches to :class:`StreamCamera` -- that is the
-    "Ubuntu PC2 bridge" path.
+    Lazily imported so a PC without the SDK still runs the webcam path. If the
+    SDK is unavailable and ``fallback_url`` is set, switches to a StreamCamera.
     """
 
     def __init__(
@@ -232,7 +316,7 @@ class RobotCamera(CameraSource):
         except ImportError as exc:
             return self._open_fallback(
                 "Unitree WebRTC SDK is not installed on this machine. "
-                "Install it with:  pip install \"unitree-webrtc-sdk[video]\"",
+                'Install it with:  pip install "unitree-webrtc-sdk[video]"',
                 exc,
             )
 
@@ -265,14 +349,11 @@ class RobotCamera(CameraSource):
             return self._fallback.read()
         if self._stream is None:
             raise CameraError("Robot camera is not open. Call open() first.")
-
         frame = self._stream.Read(timeout=self.timeout)
         if frame is None:
             return None
         if isinstance(frame, np.ndarray):
-            if frame.ndim == 2:
-                return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-            return frame
+            return cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR) if frame.ndim == 2 else frame
         raise CameraError(f"Unexpected frame type from SDK: {type(frame)!r}")
 
     def release(self) -> None:
@@ -298,24 +379,20 @@ class RobotCamera(CameraSource):
 
 
 class SyntheticCamera(CameraSource):
-    """Offline test source: bouncing coloured balls.
+    """Offline test source: bouncing coloured balls, no hardware needed."""
 
-    Lets the full pipeline run with no hardware, which makes it easy to check
-    colour thresholds before wiring up the robot.
-    """
+    PALETTE = {
+        "Red": (40, 40, 230),
+        "Green": (60, 190, 60),
+        "Blue": (230, 110, 40),
+        "Yellow": (40, 210, 210),
+    }
 
     def __init__(self, width: int = 640, height: int = 480, fps: int = 30) -> None:
         self.width = width
         self.height = height
         self.fps_target = fps
-        self._frame_index = 0
         rng = np.random.default_rng(7)
-        palette = {
-            "Red": (40, 40, 230),
-            "Green": (60, 190, 60),
-            "Blue": (230, 110, 40),
-            "Yellow": (40, 210, 210),
-        }
         self._balls = [
             {
                 "name": name,
@@ -326,7 +403,7 @@ class SyntheticCamera(CameraSource):
                 "vy": float(rng.choice([-3.0, -2.0, 2.0, 3.0])),
                 "r": 42,
             }
-            for name, bgr in palette.items()
+            for name, bgr in self.PALETTE.items()
         ]
 
     @property
@@ -361,7 +438,6 @@ class SyntheticCamera(CameraSource):
             1,
             cv2.LINE_AA,
         )
-        self._frame_index += 1
         return frame
 
     def describe(self) -> str:
@@ -375,26 +451,50 @@ def create_camera(spec: str, **kwargs) -> CameraSource:
 
         webcam            -> first camera that actually returns frames
         webcam:1          -> that exact index (no probing)
-        video:clip.mp4    -> recorded file (append \"?loop\" to repeat)
+        device:/dev/video2-> that Linux device node (same as webcam:/dev/video2)
+        video:clip.mp4    -> recorded file (append "?loop" to repeat)
         stream:http://... -> RTSP / MJPEG URL
         robot             -> R1 over WebRTC (env-configured)
-        robot:R1          -> explicit robot model
         test              -> synthetic source, no hardware
+        stereo            -> two cameras (--left / --right, defaults 0 and 1)
+        stereo:0,2        -> two explicit specs (indices, files, URLs, ...)
+        stereo:robot      -> one side-by-side stereo frame, split in half
+        stereo-split:test -> explicit side-by-side source
     """
     spec = (spec or "webcam").strip()
-
     if spec.isdigit():  # "0", "1", ...
         spec = f"webcam:{spec}"
+    if spec.startswith("/dev/video"):
+        spec = f"device:{spec}"
 
     kind, _, value = spec.partition(":")
     kind = kind.lower()
 
-    if kind in {"webcam", "cam", "camera"}:
+    if kind in {"webcam", "cam", "camera", "device", "dev"}:
+        if kind in {"device", "dev"} and not value:
+            raise ValueError("Use device:/dev/video0")
+        index = int(value) if value.isdigit() else (value or None)
         return WebcamCamera(
-            index=int(value) if value else None,
+            index=index,
             width=int(kwargs.get("width", 1280)),
             height=int(kwargs.get("height", 720)),
             fps=int(kwargs.get("fps", 30)),
+        )
+
+    if kind in {"stereo", "binocular", "stereo-split", "split-stereo"}:
+        if kind in {"stereo-split", "split-stereo"}:
+            return StereoCamera(create_camera(value, **kwargs), split=True)
+        if value:
+            if "," in value:
+                left_spec, right_spec = value.split(",", 1)
+                return StereoCamera(
+                    create_camera(left_spec, **kwargs),
+                    create_camera(right_spec, **kwargs),
+                )
+            return StereoCamera(create_camera(value, **kwargs), split=True)
+        return StereoCamera(
+            create_camera(kwargs.get("left") or "webcam:0", **kwargs),
+            create_camera(kwargs.get("right") or "webcam:1", **kwargs),
         )
 
     if kind in {"video", "file"}:
@@ -405,8 +505,6 @@ def create_camera(spec: str, **kwargs) -> CameraSource:
         return VideoFileCamera(path, loop=loop)
 
     if kind in {"stream", "rtsp", "http", "https"}:
-        # stream:rtsp://... -> take the part after the first colon;
-        # bare http://... / rtsp://... -> take the whole spec.
         url = spec if kind in {"http", "https", "rtsp"} else value
         if not url.lower().startswith(("rtsp://", "http://", "https://")):
             raise ValueError("Use stream:rtsp://... or stream:http://...")
@@ -427,8 +525,8 @@ def create_camera(spec: str, **kwargs) -> CameraSource:
         )
 
     raise ValueError(
-        f"Unknown camera spec {spec!r}. Use webcam, webcam:1, video:file.mp4, "
-        "stream:url, robot or test."
+        f"Unknown camera spec {spec!r}. Use webcam, webcam:1, device:/dev/video2, "
+        "video:file.mp4, stream:url, robot, stereo or test."
     )
 
 
@@ -437,36 +535,34 @@ _MIN_LIVE_DETAIL = 10.0  # std-dev: flat "camera off" placeholders sit near 0
 
 # Remembering the last good index makes startup instant next time: probing every
 # index costs several seconds, and DirectShow can block while a device is busy.
-_CACHE_PATH = Path(os.getenv("LOCALAPPDATA", os.path.expanduser("~"))) / "r1_ai_vision_camera.json"
+_CACHE_PATH = Path(
+    os.getenv("LOCALAPPDATA")
+    or os.getenv("XDG_CACHE_HOME")
+    or os.path.expanduser("~/.cache")
+) / "r1_ai_vision_camera.json"
 
 
 def _probe_webcam(index: int, warmup_frames: int = 12) -> dict:
     """Open one index, read a few frames and report what it actually delivers."""
-    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
-    result = {
-        "index": index,
-        "resolution": "?",
-        "mean_brightness": 0.0,
-        "detail": 0.0,
-        "live": False,
-    }
+    backend = (
+        cv2.CAP_DSHOW
+        if os.name == "nt"
+        else getattr(cv2, "CAP_V4L2", cv2.CAP_ANY)
+    )
+    result = {"index": index, "resolution": "?", "mean_brightness": 0.0, "detail": 0.0, "live": False}
 
     cap = cv2.VideoCapture(index, backend)
     try:
         if not cap.isOpened():
             return result
-
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        ok = False
-        mean = 0.0
-        detail = 0.0
+        ok, mean, detail = False, 0.0, 0.0
         for _ in range(warmup_frames):
             ok, frame = cap.read()
             if ok and frame is not None:
                 height, width = frame.shape[:2]
-                mean = float(frame.mean())
-                detail = float(frame.std())
+                mean, detail = float(frame.mean()), float(frame.std())
     finally:
         cap.release()
 
@@ -474,9 +570,7 @@ def _probe_webcam(index: int, warmup_frames: int = 12) -> dict:
         resolution=f"{width}x{height}",
         mean_brightness=round(mean, 1),
         detail=round(detail, 1),
-        live=bool(
-            ok and mean >= _MIN_LIVE_BRIGHTNESS and detail >= _MIN_LIVE_DETAIL
-        ),
+        live=bool(ok and mean >= _MIN_LIVE_BRIGHTNESS and detail >= _MIN_LIVE_DETAIL),
     )
     return result
 
@@ -497,12 +591,7 @@ def _remember_webcam_index(index: int) -> None:
 
 
 def list_webcams(max_index: int = 5) -> list[dict]:
-    """Probe local webcam indices and report what each one actually returns.
-
-    Each entry: ``{"index", "resolution", "mean_brightness", "detail", "live"}``.
-    ``live`` is False for indices that open but deliver black frames or a flat
-    "camera off" placeholder image - exactly what index 0 often is.
-    """
+    """Probe local webcam indices and report what each one actually returns."""
     found: list[dict] = []
     for index in range(max_index):
         found.append(_probe_webcam(index))
@@ -516,10 +605,8 @@ def pick_webcam(max_index: int = 5) -> int:
     The last working index is tried first, so normal starts skip probing.
     """
     cached = _cached_webcam_index()
-    if cached is not None:
-        probe = _probe_webcam(cached, warmup_frames=8)
-        if probe["live"]:
-            return cached
+    if cached is not None and _probe_webcam(cached, warmup_frames=8)["live"]:
+        return cached
 
     for probe in list_webcams(max_index):
         if probe["live"]:
@@ -530,4 +617,3 @@ def pick_webcam(max_index: int = 5) -> int:
         "No working webcam found. Check Windows Settings > Privacy > Camera, "
         "close any app using the camera, and try --source webcam:1."
     )
-

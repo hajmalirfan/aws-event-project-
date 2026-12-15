@@ -8,3 +8,6 @@ numpy>=1.24
 # Optional: Unitree R1 head camera over WebRTC. Windows support varies;
 # if it fails, use the Ubuntu PC2 bridge and --source stream:...
 # unitree-webrtc-sdk[video]
+
+# Optional: rebuild the master guide PDF (docs/build_manual.py).
+# reportlab>=4.0

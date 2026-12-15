@@ -1,8 +1,7 @@
 """Thin wrapper around Ultralytics YOLO with optional-import safety.
 
-The rest of the app can call :meth:`ObjectDetector.detect` without caring
-whether Ultralytics is installed: an unavailable model simply yields no
-detections, and the pipeline falls back to whole-frame colour detection.
+Without Ultralytics the detector simply yields no detections and the pipeline
+falls back to whole-frame colour detection.
 """
 
 from __future__ import annotations
@@ -51,7 +50,6 @@ class ObjectDetector:
         """Import Ultralytics and load weights once, at startup."""
         if self._model is not None:
             return self
-
         try:
             from ultralytics import YOLO  # type: ignore[import-not-found]
         except ImportError:
@@ -63,40 +61,34 @@ class ObjectDetector:
 
         try:
             self._model = YOLO(self.model_name)
-        except Exception as exc:  # missing weights, corrupt download, ...
-            self._error = f"Could not load YOLO model '{self.model_name}': {exc}"
-            return self
-
-        # First inference downloads/compiles weights; do it now, not mid-demo.
-        try:
+            # First inference downloads/compiles weights; do it now, not mid-demo.
             self._model.predict(
                 np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8),
                 imgsz=self.imgsz,
                 verbose=False,
                 device=self.device,
             )
-        except Exception as exc:
-            self._error = f"YOLO warm-up failed: {exc}"
+        except Exception as exc:  # missing weights, corrupt download, ...
+            self._model = None
+            self._error = f"Could not load YOLO model '{self.model_name}': {exc}"
         return self
 
     def detect(self, frame: np.ndarray, conf: Optional[float] = None) -> list[Detection]:
         if self._model is None:
             return []
 
-        results = self._model.predict(
+        detections: list[Detection] = []
+        for result in self._model.predict(
             frame,
             conf=self.conf if conf is None else conf,
             imgsz=self.imgsz,
             verbose=False,
             device=self.device,
-        )
-
-        detections: list[Detection] = []
-        for result in results:
-            names = result.names
+        ):
             for box in result.boxes:
                 x1, y1, x2, y2 = (int(v) for v in box.xyxy[0].tolist())
                 cls_id = int(box.cls[0].item())
+                names = result.names
                 label = names[cls_id] if isinstance(names, dict) else names[cls_id]
                 detections.append(
                     Detection(
@@ -121,12 +113,8 @@ def crop_roi(
     """
     height, width = frame.shape[:2]
     x1, y1, x2, y2 = box
-    box_w = x2 - x1
-    box_h = y2 - y1
-    pad_x = int(box_w * pad)
-    pad_y = int(box_h * pad)
-    inset_x = int(box_w * inset)
-    inset_y = int(box_h * inset)
+    pad_x, pad_y = int((x2 - x1) * pad), int((y2 - y1) * pad)
+    inset_x, inset_y = int((x2 - x1) * inset), int((y2 - y1) * inset)
     x1 = max(0, x1 - pad_x + inset_x)
     y1 = max(0, y1 - pad_y + inset_y)
     x2 = min(width, x2 + pad_x - inset_x)

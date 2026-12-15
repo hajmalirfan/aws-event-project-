@@ -71,6 +71,10 @@ for spec, expected_type in [
     ("video:clip.mp4", "VideoFileCamera"),
     ("stream:rtsp://192.168.1.20:8554/cam", "StreamCamera"),
     ("robot", "RobotCamera"),
+    ("stereo", "StereoCamera"),
+    ("stereo:test,test", "StereoCamera"),
+    ("stereo-split:test", "StereoCamera"),
+    ("device:/dev/video0", "WebcamCamera"),
 ]:
     camera = create_camera(spec)
     check(f"create_camera({spec!r})", type(camera).__name__ == expected_type,
@@ -100,7 +104,24 @@ for ball in source.balls:
     check(f"ball ROI -> {ball['name']}", got == ball["name"],
           f"got {got} ({coverage:.0%})")
 
-print("\n5. YOLO availability")
+print("\n5. Stereo / binocular")
+with create_camera("stereo:test,test") as stereo:
+    pair = stereo.read_pair()
+check("stereo returns two frames", pair is not None)
+left, right = pair
+check("left + right are 480x640", left.shape == right.shape == (480, 640, 3),
+      str(left.shape))
+depth = stereo.depth_map(left, right)
+check("depth map matches frame", depth.shape == left.shape, str(depth.shape))
+
+with create_camera("stereo-split:test") as split_stereo:
+    pair = split_stereo.read_pair()
+check("side-by-side split", pair is not None)
+left, right = pair
+check("split halves are 480x320", left.shape == right.shape == (480, 320, 3),
+      f"{left.shape} / {right.shape}")
+
+print("\n6. YOLO availability")
 detector = ObjectDetector().load()
 if detector.available:
     frame = source.read()

@@ -12,7 +12,7 @@ import numpy as np
 from .colors import COLOR_BGR, detect_dominant_color
 from .detector import Detection, ObjectDetector, crop_roi
 
-# How many past frames vote on an object's colour. Enough to ride out a few
+# How many past frames vote on an object's colour: enough to ride out a few
 # bad frames (shadow, motion blur) without feeling laggy in the preview.
 COLOR_VOTE_FRAMES = 8
 
@@ -68,17 +68,12 @@ class VisionPipeline:
         self.detector = detector
         self.min_color_coverage = min_color_coverage
         self.draw = draw
-
         self._last_time = time.monotonic()
         self.fps = 0.0
         self._tracks: list[_ColorTrack] = []
 
     def _stabilize(self, detections: list[Detection]) -> None:
-        """Majority-vote each object's colour over the last few frames.
-
-        A single frame of motion blur or glare should not flip a red mug to
-        "Unknown" for one log line and back again.
-        """
+        """Majority-vote each object's colour over the last few frames."""
         unmatched = list(self._tracks)
         tracks: list[_ColorTrack] = []
 
@@ -98,7 +93,6 @@ class VisionPipeline:
 
             track.box = det.box
             track.votes.append(det.color)
-
             winner, votes = Counter(track.votes).most_common(1)[0]
             # Once there is enough history, a clear majority overrides this
             # frame's (possibly noisy) answer.
@@ -113,8 +107,9 @@ class VisionPipeline:
         elapsed = now - self._last_time
         self._last_time = now
         if elapsed > 0:
+            instant = 1.0 / elapsed
             # Smooth the readout so it does not flicker every frame.
-            self.fps = 0.9 * self.fps + 0.1 * (1.0 / elapsed) if self.fps else 1.0 / elapsed
+            self.fps = 0.9 * self.fps + 0.1 * instant if self.fps else instant
 
         detections: list[Detection] = []
         if self.detector is not None and self.detector.available:
@@ -127,10 +122,9 @@ class VisionPipeline:
                     roi, self.min_color_coverage
                 )
                 if det.color == "Unknown" and roi.size:
-                    # Money shot may be patterned; retry with the whole box.
-                    roi = crop_roi(frame, det.box, pad=0.05)
+                    # Patterned object: retry with the whole box.
                     det.color, det.color_coverage = detect_dominant_color(
-                        roi, self.min_color_coverage
+                        crop_roi(frame, det.box, pad=0.05), self.min_color_coverage
                     )
             self._stabilize(detections)
 
@@ -148,7 +142,6 @@ class VisionPipeline:
             dominant_coverage=dominant_coverage,
             fps=self.fps,
         )
-
         if self.draw:
             result.frame = draw_result(result)
         return result
@@ -181,10 +174,9 @@ def draw_result(result: FrameResult) -> np.ndarray:
         )
 
     if not result.detections and result.dominant_color != "Unknown":
-        text = f"Dominant colour: {result.dominant_color}"
         cv2.putText(
             canvas,
-            text,
+            f"Dominant colour: {result.dominant_color}",
             (14, 30),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,

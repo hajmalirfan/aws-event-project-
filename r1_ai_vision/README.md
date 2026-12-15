@@ -1,8 +1,8 @@
 # R1 AI Vision
 
-Realtime **object + colour detection** on this Windows PC, with a camera layer
-built so the laptop webcam can be swapped for the Unitree R1 head camera
-without touching the detection code.
+Realtime **object + colour detection** on Windows or Ubuntu, with a camera layer
+built so a laptop webcam can be swapped for a binocular rig or the Unitree R1
+head camera without touching the detection code.
 
 ```
 camera backend  ->  VisionPipeline  ->  detections + annotated frame
@@ -20,6 +20,24 @@ Everything downstream only knows that.
 ## 1. Install
 
 Python 3.10-3.12 is fine (3.11 recommended).
+
+### Ubuntu / Linux (recommended for the R1)
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-venv python3-pip v4l-utils \
+  libgl1 libglib2.0-0 ffmpeg
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+pip install ultralytics                 # optional, object detection
+```
+
+Or just run `bash setup_ubuntu.sh`, which also adds your user to the `video`
+group (log out and back in afterwards). The full Ubuntu build guide, with every
+file and command, is `docs/R1_AI_Vision_Master_Guide.pdf`.
+
+### Windows
 
 ```powershell
 cd r1_ai_vision
@@ -77,6 +95,29 @@ python app.py --headless --frames 100          # no window, stop after 100
 python app.py --topmost --window-size 1280x720 # pinned, bigger preview
 ```
 
+### Binocular / stereo cameras
+
+Two cameras on Ubuntu (indices 0 and 2 are common when index 1 is a metadata
+node; check with `v4l2-ctl --list-devices`):
+
+```bash
+./run_stereo.sh                                # left | right | depth
+LEFT=device:/dev/video0 RIGHT=device:/dev/video4 ./run_stereo.sh
+python3 app.py --source stereo --left webcam:0 --right webcam:2 --depth
+```
+
+A single camera that already delivers a side-by-side stereo frame (the usual
+R1 head-camera / MJPEG bridge layout):
+
+```bash
+python3 app.py --source stereo-split:robot --depth
+python3 app.py --source stereo-split:stream:http://PC2:8080/video --depth
+```
+
+`--depth` adds a colourised StereoSGBM disparity panel (warm = near). Tune it
+with `--num-disparities 128` on wider images. Detection still runs on the left
+frame; the right frame and depth map are display-only.
+
 Press **q** or Esc in the preview window to stop. If the window opens behind
 other apps, Alt-Tab to **R1 AI Vision**.
 
@@ -105,6 +146,9 @@ $env:UNITREE_ROBOT="R1"
 
 pip install "unitree-webrtc-sdk[video]"
 python app.py --source robot
+
+# If the R1 exposes one side-by-side stereo stream:
+python app.py --source stereo-split:robot --depth
 ```
 
 The R1 path uses `unitree_webrtc_sdk` → `RobotConnection` → `VideoStream`,
@@ -177,9 +221,17 @@ r1_ai_vision/
   app.py              main realtime app (CLI)
   camera_test.py      minimal live-feed check
   selftest.py         offline tests, no camera needed
+  accuracy_test.py    synthetic colour benchmark
   requirements.txt
+  run_live.cmd        Windows one-click launcher
+  run_live.sh         Ubuntu single-camera launcher
+  run_stereo.sh       Ubuntu binocular launcher (left | right | depth)
+  setup_ubuntu.sh     Ubuntu one-time installer
+  docs/
+    R1_AI_Vision_Master_Guide.pdf   full Ubuntu build + all source
+    build_manual.py                 regenerates the PDF
   vision/
-    cameras.py        webcam / video / stream / R1 / synthetic backends + factory
+    cameras.py        webcam / video / stream / R1 / stereo / synthetic + factory
     colors.py         HSV ranges, masks, dominant colour
     detector.py       YOLO wrapper (optional import) + ROI crop
     pipeline.py       frame -> detections -> annotated frame
@@ -198,6 +250,9 @@ r1_ai_vision/
 | Low FPS | `--imgsz 416`, `--no-yolo`, or run YOLO on the GPU build of PyTorch |
 | Colours wrong indoors | Raise `--min-color`, add light, or tighten the HSV ranges |
 | Nothing detected | YOLO only knows its 80 pretrained classes; custom objects need training |
+| Second camera missing | `v4l2-ctl --list-devices`; pass `--left`/`--right` or `device:/dev/videoN` |
+| Depth map is mostly noise | Use two cameras rigidly side by side, same resolution; calibrate; try `--num-disparities 128` |
+| `Permission denied` on `/dev/video*` | `sudo usermod -aG video $USER`, then log out and back in |
 
 ## 8. AES key safety
 
